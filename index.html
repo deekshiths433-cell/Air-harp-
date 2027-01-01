@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>Air Harp</title>
+  <title>Air Harp v3</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -13,9 +13,6 @@
       overflow: hidden;
       height: 100vh;
       width: 100vw;
-      display: flex;
-      align-items: center;
-      justify-content: center;
     }
     video { display: none; }
     canvas {
@@ -28,51 +25,65 @@
     #startScreen {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.85);
+      background: rgba(0, 0, 0, 0.88);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 16px;
-      z-index: 10;
+      gap: 14px;
+      z-index: 20;
       text-align: center;
       padding: 24px;
     }
     button {
-      background: #ffffff;
+      background: #fff;
       color: #000;
       border: none;
-      padding: 14px 32px;
+      padding: 13px 28px;
       border-radius: 999px;
-      font-size: 18px;
+      font-size: 16px;
       font-weight: 600;
       cursor: pointer;
     }
+    #clearBtn {
+      position: fixed;
+      left: 12px;
+      bottom: 12px;
+      background: rgba(255, 255, 255, 0.16);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      z-index: 10;
+    }
     #hud {
       position: fixed;
-      right: 10px;
-      bottom: 10px;
-      background: rgba(0, 0, 0, 0.65);
+      right: 12px;
+      bottom: 12px;
+      background: rgba(0, 0, 0, 0.68);
       color: #9effa9;
       font-family: monospace;
       font-size: 12px;
-      padding: 8px 10px;
+      padding: 8px 11px;
       border-radius: 8px;
-      z-index: 5;
-      line-height: 1.4;
+      z-index: 10;
+      line-height: 1.45;
       pointer-events: none;
+      border: 1px solid rgba(158, 255, 169, 0.25);
     }
-    #status { color: #ccc; font-size: 14px; }
+    #status { color: #ccc; font-size: 14px; max-width: 340px; }
   </style>
 </head>
 <body>
   <video id="video" playsinline autoplay muted></video>
   <canvas id="canvas"></canvas>
-  <div id="hud">Hands: 0/2<br>Note: -- Hz</div>
+  <button id="clearBtn">Clear Strings</button>
+  <div id="hud">Strings: 0<br>Hands: 0/2<br>Mode: Idle<br>Note: --</div>
 
   <div id="startScreen">
-    <h2>Air Harp</h2>
-    <p id="status">Hold phone sideways & show both hands</p>
+    <h2>Air Harp v3</h2>
+    <p id="status">Pinch both hands together → pull apart → release to pin a string.<br>Sweep across to pluck. Grab both dots & compress to delete.</p>
     <button id="startBtn">Start Camera & Audio</button>
   </div>
 
@@ -84,17 +95,23 @@
     const ctx = canvas.getContext("2d");
     const startScreen = document.getElementById("startScreen");
     const startBtn = document.getElementById("startBtn");
+    const clearBtn = document.getElementById("clearBtn");
     const statusEl = document.getElementById("status");
     const hud = document.getElementById("hud");
 
     let audioCtx = null;
     let handLandmarker = null;
     let lastVideoTime = -1;
-    let prevSides = {};
-    const flashUntil = { 8: 0, 12: 0, 16: 0 };
-    let lastNoteText = "-- Hz";
 
-    const STRING_TIPS = [8, 12, 16];
+    // Pinned floating strings: { id, x1, y1, x2, y2, length, freq, vibAmp, vibPhase, vibStart, lastSides }
+    let strings = [];
+    let nextId = 1;
+
+    // Active drag state: null | { mode: 'create', x1, y1, x2, y2 } | { mode: 'delete', stringId, x1, y1, x2, y2 }
+    let dragState = null;
+    let modeLabel = "Idle";
+    let lastNoteLabel = "--";
+
     const CONNECTIONS = [
       [0,1],[1,2],[2,3],[3,4],
       [0,5],[5,6],[6,7],[7,8],
@@ -103,30 +120,58 @@
       [13,17],[17,18],[18,19],[19,20],[0,17]
     ];
 
-    function pluckString(freq) {
+    // Convert visual string length to realistic physical frequency (f proportional to 1/L)
+    function lengthToFreq(lenPx, screenW) {
+      const meters = Math.max(0.15, (lenPx / Math.max(300, screenW)) * 2.4);
+      // 0.5m ~ 330Hz (E4), 1.0m ~ 165Hz (E3), 2.0m ~ 82Hz (E2), longer goes deeper
+      const freq = 165 / meters;
+      return Math.max(42, Math.min(880, freq));
+    }
+
+    // Karplus-Strong physical plucked string synthesis
+    function pluckKarplusStrong(freq, metersLabel) {
       if (!audioCtx) return;
-      const now = audioCtx.currentTime;
-      const osc1 = audioCtx.createOscillator();
-      const osc2 = audioCtx.createOscillator();
+      const sr = audioCtx.sampleRate;
+      const duration = Math.min(3.5, Math.max(1.2, 220 / freq));
+      const totalSamples = Math.floor(sr * duration);
+      const buffer = audioCtx.createBuffer(1, totalSamples, sr);
+      const data = buffer.getChannelData(0);
+
+      const period = Math.max(16, Math.floor(sr / freq));
+      const delay = new Float32Array(period);
+
+      // Initial pluck impulse (filtered noise burst)
+      let prev = 0;
+      for (let i = 0; i < period; i++) {
+        const n = Math.random() * 2 - 1;
+        prev = 0.5 * n + 0.5 * prev;
+        delay[i] = prev;
+      }
+
+      // Higher damping for very tight short strings, longer sustain for long bass strings
+      const damp = freq > 350 ? 0.992 : (freq > 140 ? 0.995 : 0.9975);
+      let idx = 0;
+      for (let i = 0; i < totalSamples; i++) {
+        const nextIdx = (idx + 1) % period;
+        const val = 0.5 * (delay[idx] + delay[nextIdx]) * damp;
+        delay[idx] = val;
+        data[i] = val * 0.85;
+        idx = nextIdx;
+      }
+
+      const src = audioCtx.createBufferSource();
+      src.buffer = buffer;
       const gain = audioCtx.createGain();
-
-      osc1.type = "triangle";
-      osc2.type = "sine";
-      osc1.frequency.setValueAtTime(freq, now);
-      osc2.frequency.setValueAtTime(freq * 2, now);
-
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.exponentialRampToValueAtTime(0.45, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 1.1);
-
-      osc1.connect(gain);
-      osc2.connect(gain);
+      gain.gain.setValueAtTime(0.9, audioCtx.currentTime);
+      src.connect(gain);
       gain.connect(audioCtx.destination);
+      src.start();
 
-      osc1.start(now);
-      osc2.start(now);
-      osc1.stop(now + 1.15);
-      osc2.stop(now + 1.15);
+      lastNoteLabel = `${freq.toFixed(0)} Hz (${metersLabel}m)`;
+    }
+
+    function dist(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
     }
 
     function pointSide(px, py, x1, y1, x2, y2) {
@@ -140,8 +185,20 @@
       return Math.hypot(px - (x1 + u * dx), py - (y1 + u * dy));
     }
 
-    function drawHand(pts) {
-      ctx.strokeStyle = "rgba(255, 160, 50, 0.85)";
+    function isPinched(pts, w) {
+      const threshold = Math.max(30, w * 0.065);
+      return dist(pts[4], pts[8]) < threshold;
+    }
+
+    function pinchPoint(pts) {
+      return {
+        x: (pts[4].x + pts[8].x) * 0.5,
+        y: (pts[4].y + pts[8].y) * 0.5
+      };
+    }
+
+    function drawHand(pts, pinched) {
+      ctx.strokeStyle = "rgba(255, 110, 45, 0.88)";
       ctx.lineWidth = 2;
       for (const [a, b] of CONNECTIONS) {
         ctx.beginPath();
@@ -149,24 +206,45 @@
         ctx.lineTo(pts[b].x, pts[b].y);
         ctx.stroke();
       }
-      for (const p of pts) {
-        ctx.fillStyle = "#ffeb3b";
+      for (let i = 0; i < pts.length; i++) {
+        ctx.fillStyle = (pinched && (i === 4 || i === 8)) ? "#00e5ff" : "#ffeb3b";
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+        ctx.arc(pts[i].x, pts[i].y, (pinched && (i === 4 || i === 8)) ? 6 : 3.5, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    function drawGlowString(p1, p2, flash) {
+    function drawString(s, nowMs, color = "#ffffff", isPreview = false) {
+      const ageSec = (nowMs - (s.vibStart || 0)) / 1000;
+      const decay = s.vibAmp ? s.vibAmp * Math.exp(-ageSec * 4.5) : 0;
+      const offset = decay > 0.4 ? Math.sin(ageSec * 55) * decay : 0;
+
+      const mx = (s.x1 + s.x2) * 0.5;
+      const my = (s.y1 + s.y2) * 0.5;
+      const dx = s.x2 - s.x1;
+      const dy = s.y2 - s.y1;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+
       ctx.save();
-      ctx.shadowColor = flash > 0 ? "#80d8ff" : "#ffffff";
-      ctx.shadowBlur = 16 + flash * 22;
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 2.5 + flash * 4;
+      ctx.shadowColor = decay > 2 ? "#00e5ff" : color;
+      ctx.shadowBlur = isPreview ? 14 : 16 + Math.min(24, decay);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isPreview ? 3 : 2.5 + Math.min(4, decay * 0.12);
+      if (isPreview) ctx.setLineDash([8, 6]);
       ctx.beginPath();
-      ctx.moveTo(p1.x, p1.y);
-      ctx.lineTo(p2.x, p2.y);
+      ctx.moveTo(s.x1, s.y1);
+      ctx.quadraticCurveTo(mx + nx * offset, my + ny * offset, s.x2, s.y2);
       ctx.stroke();
+
+      // Draw anchor dots
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(s.x1, s.y1, 6, 0, Math.PI * 2);
+      ctx.arc(s.x2, s.y2, 6, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
 
@@ -210,63 +288,122 @@
 
       const w = canvas.width;
       const h = canvas.height;
+      const nowMs = performance.now();
 
       ctx.save();
       ctx.scale(-1, 1);
       ctx.drawImage(video, -w, 0, w, h);
       ctx.restore();
 
-      const nowMs = performance.now();
       let handCount = 0;
+      let handsPts = [];
 
       if (handLandmarker && video.currentTime !== lastVideoTime) {
         lastVideoTime = video.currentTime;
         const result = handLandmarker.detectForVideo(video, nowMs);
-        const handsPts = (result.landmarks || []).map(lmList =>
+        handsPts = (result.landmarks || []).map(lmList =>
           lmList.map(lm => ({ x: (1 - lm.x) * w, y: lm.y * h }))
         );
         handCount = handsPts.length;
 
-        handsPts.forEach(drawHand);
+        const pinchedFlags = handsPts.map(pts => isPinched(pts, w));
+        handsPts.forEach((pts, i) => drawHand(pts, pinchedFlags[i]));
 
-        if (handCount === 2) {
-          const [h1, h2] = handsPts.sort((a, b) => a[0].x - b[0].x);
-          const thumbs = [
-            { label: "L", p: h1[4] },
-            { label: "R", p: h2[4] }
-          ];
+        // Handle create or delete when BOTH hands are visible and pinched
+        if (handCount === 2 && pinchedFlags[0] && pinchedFlags[1]) {
+          const pA = pinchPoint(handsPts[0]);
+          const pB = pinchPoint(handsPts[1]);
+          const [p1, p2] = pA.x <= pB.x ? [pA, pB] : [pB, pA];
+          const sep = dist(p1, p2);
 
-          for (const tip of STRING_TIPS) {
-            const p1 = h1[tip], p2 = h2[tip];
-            const len = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-            if (len < 30) continue;
+          if (!dragState) {
+            // Check if user grabbed both anchor dots of an existing string (for delete)
+            const grabDist = Math.max(45, w * 0.11);
+            const matched = strings.find(s => {
+              const direct = dist(p1, { x: s.x1, y: s.y1 }) < grabDist && dist(p2, { x: s.x2, y: s.y2 }) < grabDist;
+              const flipped = dist(p1, { x: s.x2, y: s.y2 }) < grabDist && dist(p2, { x: s.x1, y: s.y1 }) < grabDist;
+              return direct || flipped;
+            });
 
-            const norm = Math.max(0, Math.min(1, (len - 60) / (w * 0.65)));
-            const freq = 720 - norm * 520;
-
-            for (const { label, p } of thumbs) {
-              const key = `${tip}-${label}`;
-              const d = distToSegment(p.x, p.y, p1.x, p1.y, p2.x, p2.y);
-              const side = pointSide(p.x, p.y, p1.x, p1.y, p2.x, p2.y);
-              if (key in prevSides && d < 40 && prevSides[key] * side < 0) {
-                pluckString(freq);
-                flashUntil[tip] = nowMs + 200;
-                lastNoteText = `${Math.round(freq)} Hz`;
-              }
-              prevSides[key] = side;
+            if (matched) {
+              dragState = { mode: "delete", stringId: matched.id, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+              modeLabel = "Compress to delete";
+            } else if (sep < Math.max(65, w * 0.18)) {
+              dragState = { mode: "create", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+              modeLabel = "Stretching string";
             }
-
-            const flash = Math.max(0, (flashUntil[tip] - nowMs) / 200);
-            drawGlowString(p1, p2, flash);
+          } else {
+            dragState.x1 = p1.x; dragState.y1 = p1.y;
+            dragState.x2 = p2.x; dragState.y2 = p2.y;
           }
+        } else if (dragState) {
+          // Released pinch -> finalize create or delete
+          const finalLen = Math.hypot(dragState.x2 - dragState.x1, dragState.y2 - dragState.y1);
+          if (dragState.mode === "create" && finalLen > Math.max(55, w * 0.12)) {
+            const freq = lengthToFreq(finalLen, w);
+            strings.push({
+              id: nextId++,
+              x1: dragState.x1, y1: dragState.y1,
+              x2: dragState.x2, y2: dragState.y2,
+              length: finalLen,
+              freq,
+              vibAmp: 14,
+              vibStart: nowMs,
+              lastSides: {}
+            });
+            const m = Math.max(0.15, (finalLen / Math.max(300, w)) * 2.4).toFixed(2);
+            pluckKarplusStrong(freq, m);
+          } else if (dragState.mode === "delete" && finalLen < Math.max(70, w * 0.16)) {
+            strings = strings.filter(s => s.id !== dragState.stringId);
+            lastNoteLabel = "Deleted";
+          }
+          dragState = null;
+          modeLabel = "Idle";
         } else {
-          prevSides = {};
+          modeLabel = "Play / Pinch 2 hands";
+        }
+
+        // Pluck detection using index fingertip (8) and middle fingertip (12) of all visible hands
+        if (!dragState) {
+          handsPts.forEach((pts, hIdx) => {
+            for (const tipIdx of [8, 12]) {
+              const p = pts[tipIdx];
+              for (const s of strings) {
+                const key = `${hIdx}-${tipIdx}`;
+                const d = distToSegment(p.x, p.y, s.x1, s.y1, s.x2, s.y2);
+                const side = pointSide(p.x, p.y, s.x1, s.y1, s.x2, s.y2);
+                if (key in s.lastSides && d < 36 && s.lastSides[key] * side < 0) {
+                  s.vibAmp = 24;
+                  s.vibStart = nowMs;
+                  const m = Math.max(0.15, (s.length / Math.max(300, w)) * 2.4).toFixed(2);
+                  pluckKarplusStrong(s.freq, m);
+                }
+                s.lastSides[key] = side;
+              }
+            }
+          });
         }
       }
 
-      hud.innerHTML = `Hands: ${handCount}/2<br>Note: ${lastNoteText}`;
+      // Draw all pinned strings
+      for (const s of strings) {
+        const isDeleting = dragState && dragState.mode === "delete" && dragState.stringId === s.id;
+        drawString(s, nowMs, isDeleting ? "#ff5252" : "#ffffff", false);
+      }
+
+      // Draw active stretch preview line
+      if (dragState && dragState.mode === "create") {
+        drawString(dragState, nowMs, "#00e5ff", true);
+      }
+
+      hud.innerHTML = `Strings: ${strings.length}<br>Hands: ${handCount}/2<br>Mode: ${modeLabel}<br>Note: ${lastNoteLabel}`;
       requestAnimationFrame(loop);
     }
+
+    clearBtn.addEventListener("click", () => {
+      strings = [];
+      lastNoteLabel = "Cleared";
+    });
 
     startBtn.addEventListener("click", () => {
       init().catch(err => {
