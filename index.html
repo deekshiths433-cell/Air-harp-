@@ -103,11 +103,9 @@
     let handLandmarker = null;
     let lastVideoTime = -1;
 
-    // Pinned floating strings: { id, x1, y1, x2, y2, length, freq, vibAmp, vibPhase, vibStart, lastSides }
     let strings = [];
     let nextId = 1;
 
-    // Active drag state: null | { mode: 'create', x1, y1, x2, y2 } | { mode: 'delete', stringId, x1, y1, x2, y2 }
     let dragState = null;
     let modeLabel = "Idle";
     let lastNoteLabel = "--";
@@ -120,15 +118,12 @@
       [13,17],[17,18],[18,19],[19,20],[0,17]
     ];
 
-    // Convert visual string length to realistic physical frequency (f proportional to 1/L)
     function lengthToFreq(lenPx, screenW) {
       const meters = Math.max(0.15, (lenPx / Math.max(300, screenW)) * 2.4);
-      // 0.5m ~ 330Hz (E4), 1.0m ~ 165Hz (E3), 2.0m ~ 82Hz (E2), longer goes deeper
       const freq = 165 / meters;
       return Math.max(42, Math.min(880, freq));
     }
 
-    // Karplus-Strong physical plucked string synthesis
     function pluckKarplusStrong(freq, metersLabel) {
       if (!audioCtx) return;
       const sr = audioCtx.sampleRate;
@@ -140,7 +135,6 @@
       const period = Math.max(16, Math.floor(sr / freq));
       const delay = new Float32Array(period);
 
-      // Initial pluck impulse (filtered noise burst)
       let prev = 0;
       for (let i = 0; i < period; i++) {
         const n = Math.random() * 2 - 1;
@@ -148,7 +142,6 @@
         delay[i] = prev;
       }
 
-      // Higher damping for very tight short strings, longer sustain for long bass strings
       const damp = freq > 350 ? 0.992 : (freq > 140 ? 0.995 : 0.9975);
       let idx = 0;
       for (let i = 0; i < totalSamples; i++) {
@@ -238,7 +231,6 @@
       ctx.quadraticCurveTo(mx + nx * offset, my + ny * offset, s.x2, s.y2);
       ctx.stroke();
 
-      // Draw anchor dots
       ctx.setLineDash([]);
       ctx.fillStyle = color;
       ctx.beginPath();
@@ -309,7 +301,6 @@
         const pinchedFlags = handsPts.map(pts => isPinched(pts, w));
         handsPts.forEach((pts, i) => drawHand(pts, pinchedFlags[i]));
 
-        // Handle create or delete when BOTH hands are visible and pinched
         if (handCount === 2 && pinchedFlags[0] && pinchedFlags[1]) {
           const pA = pinchPoint(handsPts[0]);
           const pB = pinchPoint(handsPts[1]);
@@ -317,7 +308,6 @@
           const sep = dist(p1, p2);
 
           if (!dragState) {
-            // Check if user grabbed both anchor dots of an existing string (for delete)
             const grabDist = Math.max(45, w * 0.11);
             const matched = strings.find(s => {
               const direct = dist(p1, { x: s.x1, y: s.y1 }) < grabDist && dist(p2, { x: s.x2, y: s.y2 }) < grabDist;
@@ -337,7 +327,6 @@
             dragState.x2 = p2.x; dragState.y2 = p2.y;
           }
         } else if (dragState) {
-          // Released pinch -> finalize create or delete
           const finalLen = Math.hypot(dragState.x2 - dragState.x1, dragState.y2 - dragState.y1);
           if (dragState.mode === "create" && finalLen > Math.max(55, w * 0.12)) {
             const freq = lengthToFreq(finalLen, w);
@@ -363,7 +352,6 @@
           modeLabel = "Play / Pinch 2 hands";
         }
 
-        // Pluck detection using index fingertip (8) and middle fingertip (12) of all visible hands
         if (!dragState) {
           handsPts.forEach((pts, hIdx) => {
             for (const tipIdx of [8, 12]) {
@@ -385,13 +373,11 @@
         }
       }
 
-      // Draw all pinned strings
       for (const s of strings) {
         const isDeleting = dragState && dragState.mode === "delete" && dragState.stringId === s.id;
         drawString(s, nowMs, isDeleting ? "#ff5252" : "#ffffff", false);
       }
 
-      // Draw active stretch preview line
       if (dragState && dragState.mode === "create") {
         drawString(dragState, nowMs, "#00e5ff", true);
       }
